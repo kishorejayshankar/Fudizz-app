@@ -29,6 +29,7 @@ import type {
   PostComment,
   SaveStatus,
 } from "../lib/types";
+import { supabase } from "../lib/supabase";
 
 type View = "home" | "explore" | "create" | "circles" | "profile";
 
@@ -82,6 +83,45 @@ const CUISINE_TINT: Record<string, string> = {
   Desserts: "#FBE4F0",
   Bakery: "#F3E8D8",
 };
+
+/** Map a Supabase `posts` row back to the app's DishPost shape. */
+function rowToDishPost(
+  row: Record<string, unknown>,
+  authorName: string,
+  authorHandle: string,
+): DishPost {
+  const cuisine = String(row.cuisine ?? "South Indian");
+  return {
+    id: String(row.id),
+    type: row.type === "question" ? "question" : "dish",
+    author: {
+      name: authorName,
+      handle: authorHandle,
+      tasteLine: "Food lover",
+      color: "#C2410C",
+    },
+    dish: String(row.dish_name ?? "Dish"),
+    place: String(row.place_name ?? ""),
+    neighbourhood: String(row.neighbourhood ?? "Chennai"),
+    cuisine,
+    community: String(row.community_id ?? "dosa"),
+    timeLabel: "From cloud",
+    emoji: CUISINE_EMOJI[cuisine] ?? "🍽️",
+    tint: CUISINE_TINT[cuisine] ?? "#FDE8C8",
+    image: row.photo_url ? String(row.photo_url) : undefined,
+    spice: Number(row.spice_level ?? 3),
+    textures: Array.isArray(row.textures) ? (row.textures as string[]) : [],
+    flavours: Array.isArray(row.flavours) ? (row.flavours as string[]) : [],
+    portion: String(row.portion ?? "Not added"),
+    price: String(row.price_range ?? "₹120–180"),
+    liked: String(row.liked ?? ""),
+    change: String(row.would_change ?? ""),
+    again: Boolean(row.would_order_again),
+    likes: 0,
+    comments: [],
+    question: row.question ? String(row.question) : undefined,
+  };
+}
 
 /* ---------------- Small helpers ---------------- */
 
@@ -285,6 +325,8 @@ export default function Home() {
   const [loaded, setLoaded] = useState(false);
   const [user, setUser] = useState<CurrentUser | null>(null);
   const [editingTaste, setEditingTaste] = useState(false);
+  const [cloudUid, setCloudUid] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
 
   const [myPosts, setMyPosts] = useState<DishPost[]>([]);
   const [saves, setSaves] = useState<Record<string, SaveStatus>>({});
@@ -303,6 +345,8 @@ export default function Home() {
 
   /* Landing form */
   const [loginName, setLoginName] = useState("");
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
   const [loginArea, setLoginArea] = useState("Anna Nagar");
 
   /* Create post form */
@@ -323,7 +367,8 @@ export default function Home() {
 
   /* Load saved data */
   useEffect(() => {
-    setUser(loadJSON<CurrentUser | null>(KEYS.user, null));
+    const existingUser = loadJSON<CurrentUser | null>(KEYS.user, null);
+    setUser(existingUser);
     setMyPosts(loadJSON<DishPost[]>(KEYS.myPosts, []));
     setSaves(loadJSON<Record<string, SaveStatus>>(KEYS.saves, {}));
     setLikedIds(loadJSON<string[]>(KEYS.liked, []));
@@ -332,6 +377,67 @@ export default function Home() {
     setJoined(loadJSON<string[]>(KEYS.joined, []));
     setReported(loadJSON<string[]>(KEYS.reported, []));
     setLoaded(true);
+
+    // Cloud restore: if signed in to Supabase, load profile + my cloud posts.
+    if (supabase) {
+      (async () => {
+        try {
+          const {
+            data: { session },
+          } = await supabase.auth.getSession();
+          const uid = session?.user?.id;
+          if (!uid) return;
+          setCloudUid(uid);
+          const { data: profile } = await supabase
+            .from("profiles")
+            .select("*")
+            .eq("id", uid)
+            .single();
+          const authorName =
+            profile?.display_name ?? existingUser?.name ?? "Food lover";
+          const authorHandle =
+            profile?.handle ?? slugHandle(authorName);
+          if (profile) {
+            setUser({
+              name: authorName,
+              neighbourhood:
+                profile.neighbourhood ?? existingUser?.neighbourhood ?? "Anna Nagar",
+              dna: profile.spice_level
+                ? {
+                    spice: profile.spice_level,
+                    textures: profile.textures ?? [],
+                    cuisines: profile.favourite_cuisines ?? [],
+                    diet: (profile.diet as FoodDNA["diet"]) || "Both",
+                    adventurous:
+                      (profile.adventurous as FoodDNA["adventurous"]) || "Medium",
+                    budget: profile.budget || "₹₹",
+                  }
+                : null,
+            });
+          }
+          const { data: rows } = await supabase
+            .from("posts")
+            .select("*")
+            .eq("author_id", uid)
+            .order("created_at", { ascending: false });
+          if (rows && rows.length > 0) {
+            const cloudPosts = rows.map((r) =>
+              rowToDishPost(
+                r as Record<string, unknown>,
+                authorName,
+                authorHandle,
+              ),
+            );
+            setMyPosts((prev) => [
+              ...cloudPosts,
+              ...prev.filter((p) => !cloudPosts.some((c) => c.id === p.id)),
+            ]);
+          }
+        } catch {
+          // Cloud restore is best-effort; on-device demo data still works.
+        }
+      })();
+    }
   }, []);
 
   /* Save data whenever it changes */
@@ -473,6 +579,75 @@ export default function Home() {
     showToast("Thanks — reported. Our moderator will review this post.");
   };
 
+  /** Landing button: creates a Supabase cloud account (email+password), then enters. */
+  const startAccount = async () => {
+    const name = loginName.trim();
+    if (!name) {
+      showToast("Please enter your name to continue");
+      return;
+    }
+    if (!supabase) {
+      setUser({ name, neighbourhood: loginArea, dna: null });
+      return;
+    }
+    const email = loginEmail.trim();
+    if (!email || loginPassword.length < 6) {
+      showToast("Enter your email and a password of 6+ characters");
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      let { data, error } = await supabase.auth.signUp({
+        email,
+        password: loginPassword,
+        options: { data: { display_name: name } },
+      });
+      if (error && /already|registered|exists/i.test(error.message)) {
+        const si = await supabase.auth.signInWithPassword({
+          email,
+          password: loginPassword,
+        });
+        data = si.data;
+        error = si.error;
+      }
+      if (error) {
+        showToast(`Account error: ${error.message}`);
+        return;
+      }
+      let uid = data.session?.user?.id;
+      if (!uid) {
+        const si = await supabase.auth.signInWithPassword({
+          email,
+          password: loginPassword,
+        });
+        uid = si.data.session?.user?.id;
+        if (si.error) {
+          showToast(`Login error: ${si.error.message}`);
+          return;
+        }
+      }
+      if (uid) {
+        setCloudUid(uid);
+        // One row per user in the cloud `profiles` table (Food DNA joins later).
+        await supabase.from("profiles").upsert(
+          {
+            id: uid,
+            display_name: name,
+            handle: slugHandle(name),
+            neighbourhood: loginArea,
+          },
+          { onConflict: "id" },
+        );
+      }
+      setUser({ name, neighbourhood: loginArea, dna: null });
+      showToast("Welcome to Fudizz! Your cloud account is ready.");
+    } catch {
+      showToast("Could not create account. Check your internet and try again.");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
   const handlePhoto = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -484,7 +659,7 @@ export default function Home() {
   const toggleChip = (list: string[], setList: (v: string[]) => void, v: string) =>
     setList(list.includes(v) ? list.filter((x) => x !== v) : [...list, v]);
 
-  const submitPost = () => {
+  const submitPost = async () => {
     if (!user) return;
     if (!cDish.trim() || !cPlace.trim()) {
       showToast("Please add dish name and place name");
@@ -521,7 +696,66 @@ export default function Home() {
       likes: 0,
       comments: [],
     };
-    setMyPosts((prev) => [post, ...prev]);
+    // Save a real row in the cloud `posts` table when signed in.
+    let finalPost = post;
+    if (supabase && cloudUid) {
+      const { data, error } = await supabase
+        .from("posts")
+        .insert({
+          author_id: cloudUid,
+          type: "dish",
+          community_id: cCommunity,
+          dish_name: post.dish,
+          place_name: post.place,
+          neighbourhood: post.neighbourhood,
+          cuisine: post.cuisine,
+          spice_level: post.spice,
+          textures: post.textures,
+          flavours: post.flavours,
+          portion: post.portion,
+          price_range: post.price,
+          liked: post.liked,
+          would_change: post.change,
+          would_order_again: post.again,
+          photo_url: null, // photo cloud storage (bucket) is the next step
+        })
+        .select()
+        .single();
+      if (error) {
+        showToast(`Post saved on this device only — cloud error: ${error.message}`);
+      } else if (data) {
+        finalPost = { ...post, id: String(data.id) };
+      }
+    }
+    setMyPosts((prev) => [finalPost, ...prev]);
+
+    // Optional Google Sheets mirror (see google-sheets/mirror-script.gs).
+    // Fire-and-forget: the post already succeeded, a mirror failure must not block the UI.
+    const sheetsUrl = process.env.NEXT_PUBLIC_SHEETS_MIRROR_URL;
+    if (sheetsUrl) {
+      void fetch(sheetsUrl, {
+        method: "POST",
+        mode: "no-cors",
+        headers: { "Content-Type": "text/plain" },
+        body: JSON.stringify({
+          author: post.author.name,
+          handle: post.author.handle,
+          dish: post.dish,
+          place: post.place,
+          neighbourhood: post.neighbourhood,
+          cuisine: post.cuisine,
+          community: post.community,
+          spice: post.spice,
+          textures: post.textures,
+          flavours: post.flavours,
+          price: post.price,
+          portion: post.portion,
+          liked: post.liked,
+          change: post.change,
+          again: post.again,
+        }),
+      }).catch(() => undefined);
+    }
     setCDish("");
     setCPlace("");
     setCPortion("");
@@ -534,6 +768,8 @@ export default function Home() {
   };
 
   const resetDemo = () => {
+    if (supabase) void supabase.auth.signOut();
+    setCloudUid(null);
     Object.values(KEYS).forEach((k) => localStorage.removeItem(k));
     setUser(null);
     setMyPosts([]);
@@ -613,6 +849,34 @@ export default function Home() {
                 autoComplete="name"
               />
             </div>
+            {supabase && (
+              <>
+                <div className="field">
+                  <label htmlFor="login-email">Email for your free account</label>
+                  <input
+                    id="login-email"
+                    type="email"
+                    className="text-input"
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    autoComplete="email"
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="login-password">Password (6+ characters)</label>
+                  <input
+                    id="login-password"
+                    type="password"
+                    className="text-input"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Choose a password"
+                    autoComplete="current-password"
+                  />
+                </div>
+              </>
+            )}
             <div className="field">
               <label htmlFor="login-area">Your area</label>
               <select
@@ -629,20 +893,20 @@ export default function Home() {
             <button
               type="button"
               className="btn-primary"
-              onClick={() => {
-                const name = loginName.trim();
-                if (!name) {
-                  showToast("Please enter your name to continue");
-                  return;
-                }
-                setUser({ name, neighbourhood: loginArea, dna: null });
-              }}
+              disabled={authBusy}
+              onClick={() => void startAccount()}
             >
-              <FlameIcon size={19} /> Enter Fudizz
+              <FlameIcon size={19} />{" "}
+              {authBusy
+                ? "Creating your account…"
+                : supabase
+                  ? "Create free account & Enter Fudizz"
+                  : "Enter Fudizz"}
             </button>
             <p className="demo-note">
-              First version demo: your details stay only on this device. Free Google
-              login with Supabase comes next.
+              {supabase
+                ? "Your taste card and dish posts are saved in the Fudizz cloud database (Supabase)."
+                : "Demo mode: your details stay only on this device."}
             </p>
           </div>
 
@@ -703,6 +967,21 @@ export default function Home() {
             setUser({ ...user, dna, neighbourhood });
             setEditingTaste(false);
             setCArea(neighbourhood);
+            if (supabase && cloudUid) {
+              // Food DNA is stored as columns on the user's profiles row.
+              void supabase
+                .from("profiles")
+                .update({
+                  neighbourhood,
+                  spice_level: dna.spice,
+                  textures: dna.textures,
+                  favourite_cuisines: dna.cuisines,
+                  diet: dna.diet,
+                  adventurous: dna.adventurous,
+                  budget: dna.budget,
+                })
+                .eq("id", cloudUid);
+            }
             showToast("Taste card saved. Your feed is ready!");
           }}
         />
@@ -1015,8 +1294,9 @@ export default function Home() {
               <CheckIcon size={19} /> Post my experience
             </button>
             <p className="demo-note">
-              Demo version: posts are saved on this device. Cloud saving with Supabase
-              comes with your free account setup.
+              {supabase && cloudUid
+                ? "Your post is saved in the cloud database — watch it appear in Supabase Table Editor (posts table)."
+                : "Demo version: posts are saved on this device."}
             </p>
           </>
         )}
