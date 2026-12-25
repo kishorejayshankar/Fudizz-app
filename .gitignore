@@ -1,0 +1,15 @@
+# dependencies
+/node_modules
+
+# next.js build output (the live site copy in /docs IS committed on purpose)
+/.next/
+/out/
+
+# env files (secrets - never upload these)
+.env*.local
+.env
+
+# misc
+.DS_Store
+*.pem
+npm-debug.log*
