@@ -980,7 +980,8 @@ export default function Home() {
                   adventurous: dna.adventurous,
                   budget: dna.budget,
                 })
-                .eq("id", cloudUid);
+                .eq("id", cloudUid)
+                .then(() => undefined);
             }
             showToast("Taste card saved. Your feed is ready!");
           }}
