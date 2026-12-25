@@ -16,6 +16,7 @@ echo.
 echo  Step 2 of 3: Preparing the live files in docs folder...
 if exist docs rmdir /s /q docs
 xcopy out docs /E /I /Y > nul
+type nul > docs\.nojekyll
 echo.
 echo  Step 3 of 3: Saving to GitHub (your backup + live host)...
 git add -A
