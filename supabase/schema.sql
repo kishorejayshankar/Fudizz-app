@@ -110,6 +110,16 @@ create table if not exists public.reports (
   created_at timestamptz not null default now()
 );
 
+-- ---------- Table permissions for the Data API (anon/authenticated roles) ----------
+-- New Supabase projects do NOT grant these automatically to SQL-created tables.
+grant usage on schema public to anon, authenticated;
+grant select on public.profiles, public.communities, public.community_members,
+  public.posts, public.comments, public.follows, public.likes, public.saves, public.reports
+  to anon, authenticated;
+grant insert, update, delete on public.profiles, public.community_members, public.posts,
+  public.comments, public.follows, public.likes, public.saves, public.reports
+  to authenticated;
+
 -- ---------- Row Level Security (who can see/change what) ----------
 alter table public.profiles enable row level security;
 alter table public.communities enable row level security;
